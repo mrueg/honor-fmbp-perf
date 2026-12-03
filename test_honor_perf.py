@@ -299,6 +299,29 @@ class ErrorLogTests(unittest.TestCase):
         client.close()
 
 
+class StatusTests(unittest.TestCase):
+    def test_status_served_from_last_poll(self):
+        controller = Mock()
+        controller.last_state = (0, 1, 80, (0,) * 9)
+        controller.status.return_value = 'Smart Mode · AC 80%'
+        listener, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        fake_listener = Mock()
+        fake_listener.accept.return_value = (listener, None)
+        client.sendall(b'status')
+        daemon.serve_client(fake_listener, controller)
+        self.assertEqual(client.recv(4096), b'OK Smart Mode \xc2\xb7 AC 80%')
+        controller.update.assert_not_called()
+        client.close()
+
+    def test_status_marks_fallback_pl2_table(self):
+        with patch.object(daemon, 'limits', return_value='PL1 65W / PL2 72W'):
+            state = (0, 1, 80, (0,) * 9)
+            fallback = daemon.Controller(daemon.FALLBACK)
+            self.assertIn('fallback', fallback.status(state))
+            parsed = daemon.Controller(dict(daemon.FALLBACK))
+            self.assertNotIn('fallback', parsed.status(state))
+
+
 class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.mode, self.ac, self.capacity = 0, 1, 90

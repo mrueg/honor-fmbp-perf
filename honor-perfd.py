@@ -415,6 +415,7 @@ class Controller:
         self.sleep_offset = self.offset()
         self.last_pl1 = None
         self.last_epp_key = None
+        self.last_state = None
         self.next_imok = 0
 
     @staticmethod
@@ -560,16 +561,25 @@ class Controller:
             if eligible:
                 self.armed = False
 
+        self.last_state = state
         if command:
-            mode, ac, capacity, _ = state
-            if not auto_enabled:
-                policy = 'manual'
-            elif self.manual_balanced_override:
-                policy = 'manual-override (Smart)'
-            else:
-                policy = f'auto (>={threshold}% AC)'
-            supply = 'AC' if ac else 'Battery'
-            return f'{MODES[mode]} · {supply} {capacity}% · {limits()} · {policy}'
+            return self.status(state)
+
+    def status(self, state=None):
+        """Describe a state, by default the one from the last poll (no WMI call)."""
+        mode, ac, capacity, _ = state or self.last_state
+        threshold = self.config['auto_high_threshold']
+        if not threshold:
+            policy = 'manual'
+        elif self.manual_balanced_override:
+            policy = 'manual-override (Smart)'
+        else:
+            policy = f'auto (>={threshold}% AC)'
+        supply = 'AC' if ac else 'Battery'
+        text = f'{MODES[mode]} · {supply} {capacity}% · {limits()} · {policy}'
+        if self.targets is FALLBACK:
+            text += ' · PL2 table: BIOS 1.16 225H fallback (DataVault unreadable)'
+        return text
 
 
 def read_events(fd):
@@ -627,7 +637,12 @@ def serve_client(listener, controller):
             )
             if command != 'status' and uid and uid not in active_uids():
                 raise ValueError('changing mode requires root or an active local session')
-            result = 'OK ' + controller.update(command)
+            # Anyone may ask for status: answer from the last poll instead of
+            # running WMI calls and the mode policy for every request.
+            if command == 'status' and controller.last_state is not None:
+                result = 'OK ' + controller.status()
+            else:
+                result = 'OK ' + controller.update(command)
         except (ValueError, OSError) as exc:
             result = 'ERR ' + str(exc)
         except Exception:  # answer the client; the daemon keeps running
@@ -664,7 +679,7 @@ def main():
     try:
         targets = parse_vault(VAULT.read_bytes())
     except (OSError, ValueError, struct.error, lzma.LZMAError) as exc:
-        logging.warning('DataVault: %s; using BIOS 1.16 225H fallback', exc)
+        logging.warning('DataVault: %s; using BIOS 1.16 225H fallback PL2 table', exc)
         targets = FALLBACK
     controller = Controller(targets, config=config)
     fd = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
