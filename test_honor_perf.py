@@ -153,6 +153,23 @@ class InterfaceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 daemon.load_config()
 
+    def test_config_error_names_the_variable(self):
+        with patch.dict(os.environ, {'HONOR_PERF_IMOK_INTERVAL': '4s'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'HONOR_PERF_IMOK_INTERVAL'):
+                daemon.load_config()
+
+    def test_main_exit_codes_prevent_restart_loops(self):
+        # honor-perf.service: RestartPreventExitStatus=69 78
+        unit = (HERE / 'honor-perf.service').read_text()
+        self.assertIn('RestartPreventExitStatus=69 78', unit)
+        with self.assertLogs(level='ERROR'):
+            with patch.dict(os.environ, {'HONOR_PERF_IMOK_INTERVAL': 'x'}, clear=True):
+                self.assertEqual(daemon.main(), daemon.EXIT_CONFIG)
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(daemon, 'check_dmi', side_effect=RuntimeError('Unsupported machine')):
+                self.assertEqual(daemon.main(), daemon.EXIT_UNAVAILABLE)
+        self.assertEqual((daemon.EXIT_UNAVAILABLE, daemon.EXIT_CONFIG), (69, 78))
+
     def test_imok_only_writes_when_thermald_active(self):
         fake_imok = Mock()
         fake_imok.exists.return_value = True

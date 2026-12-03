@@ -32,6 +32,11 @@ EVENT = re.compile(rb'Unknown key pressed, code: 0x02a([0156])\b', re.I)
 MODES = ('Smart Mode', 'High Performance')
 TITLE = 'Honor Performance Mode'
 
+# Exit codes that restarting cannot fix (sysexits.h); honor-perf.service lists
+# them in RestartPreventExitStatus= so systemd does not restart in a loop.
+EXIT_UNAVAILABLE = 69  # EX_UNAVAILABLE: not an FMB-P
+EXIT_CONFIG = 78       # EX_CONFIG: invalid /etc/default/honor-perf
+
 # BIOS 1.16 / Core Ultra 5 225H fallback PL2 limits (mW).
 # Fault limits are preserved even if the firmware DataVault cannot be read.
 FALLBACK = dict(
@@ -43,7 +48,12 @@ FALLBACK = dict(
 
 def env_int(name, default):
     raw = os.environ.get(name, '').strip()
-    return int(raw) if raw else default
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f'{name} must be an integer, got {raw!r}') from None
 
 
 def env_bool(name, default=True):
@@ -513,13 +523,17 @@ def serve_client(listener, controller):
 
 def main():
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
-    config = load_config()
+    try:
+        config = load_config()
+    except ValueError as exc:
+        logging.error('/etc/default/honor-perf: %s', exc)
+        return EXIT_CONFIG
     if not config['ignore_dmi']:
         try:
             check_dmi()
         except (OSError, RuntimeError) as exc:
             logging.error('%s', exc)
-            return 1
+            return EXIT_UNAVAILABLE
     try:
         targets = parse_vault(VAULT.read_bytes())
     except (OSError, ValueError, struct.error, lzma.LZMAError) as exc:
