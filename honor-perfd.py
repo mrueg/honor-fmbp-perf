@@ -64,12 +64,25 @@ def env_bool(name, default=True):
     return raw not in ('0', 'false', 'no', 'off')
 
 
+# Values energy_performance_preference accepts besides a number 0..255.
+EPP_NAMES = ('default', 'performance', 'balance_performance', 'balance_power', 'power')
+# What power-profiles-daemon/tuned-ppd write for 'balanced' on AC; the kernel
+# reports a written 128 by its name.
+PROFILE_BALANCED_EPP = ('balance_performance', '128')
+
+
 def load_config():
     threshold = env_int('HONOR_PERF_AUTO_HIGH_THRESHOLD', 0)
     if threshold and not (20 <= threshold <= 100):
         raise ValueError('HONOR_PERF_AUTO_HIGH_THRESHOLD must be 0 (off) or 20..100')
     imok_interval = max(0, env_int('HONOR_PERF_IMOK_INTERVAL', 4))
     ac_balanced_epp = os.environ.get('HONOR_PERF_AC_BALANCED_EPP', '64').strip()
+    if ac_balanced_epp and not (
+            ac_balanced_epp in EPP_NAMES
+            or (ac_balanced_epp.isdigit() and int(ac_balanced_epp) <= 255)):
+        raise ValueError(
+            'HONOR_PERF_AC_BALANCED_EPP must be empty, 0..255 or one of '
+            + ', '.join(EPP_NAMES) + f', got {ac_balanced_epp!r}')
     return dict(
         auto_high_threshold=threshold,
         notify=env_bool('HONOR_PERF_NOTIFY', True),
@@ -336,6 +349,21 @@ def set_epp(mode, ac, ac_balanced_epp='64'):
             pass
 
 
+def restore_ac_balanced_epp(value):
+    """Re-apply the AC Smart Mode EPP where the profile daemon reset it.
+
+    Switching the desktop's power profile back to balanced makes
+    power-profiles-daemon (or tuned-ppd) write balance_performance again. Only
+    that value is replaced, so a power-saver or performance choice stays.
+    """
+    for path in CPUFREQ.glob('policy*/energy_performance_preference'):
+        try:
+            if path.read_text().strip() in PROFILE_BALANCED_EPP:
+                path.write_text(value + '\n')
+        except OSError:
+            pass
+
+
 def thermald_active():
     try:
         res = subprocess.run(
@@ -416,6 +444,8 @@ class Controller:
             if not keep_epp:
                 set_epp(mode, ac, self.config['ac_balanced_epp'])
             self.last_epp_key = (mode, ac)
+        elif not mode and ac and self.config['ac_balanced_epp']:
+            restore_ac_balanced_epp(self.config['ac_balanced_epp'])
         wanted = target(ac, oem, self.targets) * 1000
         if number(PL2) != wanted:
             PL2.write_text(str(wanted))

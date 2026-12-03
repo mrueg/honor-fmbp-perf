@@ -191,6 +191,31 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(daemon.main(), daemon.EXIT_UNAVAILABLE)
         self.assertIn('Secure Boot', logs.output[0])
 
+    def test_ac_balanced_epp_validation(self):
+        for good in ('', '64', '0', '255', 'balance_power'):
+            with patch.dict(os.environ, {'HONOR_PERF_AC_BALANCED_EPP': good}, clear=True):
+                self.assertEqual(daemon.load_config()['ac_balanced_epp'], good)
+        for bad in ('256', '-1', '6 4', 'turbo'):
+            with patch.dict(os.environ, {'HONOR_PERF_AC_BALANCED_EPP': bad}, clear=True):
+                with self.assertRaisesRegex(ValueError, 'HONOR_PERF_AC_BALANCED_EPP'):
+                    daemon.load_config()
+
+    def test_restore_ac_balanced_epp_only_replaces_balanced(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            values = {'policy0': 'balance_performance', 'policy1': '128',
+                      'policy2': 'power', 'policy3': 'performance'}
+            for policy, value in values.items():
+                (root / policy).mkdir()
+                (root / policy / 'energy_performance_preference').write_text(value + '\n')
+            with patch.object(daemon, 'CPUFREQ', root):
+                daemon.restore_ac_balanced_epp('64')
+            after = {p: (root / p / 'energy_performance_preference').read_text().strip()
+                     for p in values}
+            self.assertEqual(after, {'policy0': '64', 'policy1': '64',
+                                     'policy2': 'power', 'policy3': 'performance'})
+
     def test_imok_only_writes_when_thermald_active(self):
         fake_imok = Mock()
         fake_imok.exists.return_value = True
@@ -251,6 +276,7 @@ class ControllerTests(unittest.TestCase):
         self.profile = Mock()
         self.current_profile = Mock(return_value='power-saver')
         self.epp = Mock()
+        self.restore_epp = Mock()
         self.imok = Mock()
         self.stub = Mock(side_effect=self.set_mode)
         pl2 = Mock()
@@ -268,6 +294,7 @@ class ControllerTests(unittest.TestCase):
             get_power_profile=self.current_profile,
             notify=self.notify,
             set_epp=self.epp,
+            restore_ac_balanced_epp=self.restore_epp,
             ping_imok=self.imok,
             PL2=pl2,
             PL1=pl1,
@@ -332,6 +359,18 @@ class ControllerTests(unittest.TestCase):
         ctrl = daemon.Controller(daemon.FALLBACK)
         ctrl.update()
         self.profile.assert_called_once_with('balanced')
+
+    def test_ac_smart_mode_restores_epp_after_profile_change(self):
+        self.current_profile.return_value = 'balanced'
+        ctrl = daemon.Controller(daemon.FALLBACK)
+        ctrl.update()                       # first poll: EPP set once via set_epp
+        self.epp.assert_called_once()
+        self.restore_epp.assert_not_called()
+        ctrl.update()                       # steady AC Smart Mode: check every poll
+        self.restore_epp.assert_called_once_with('64')
+        self.mode = 1
+        ctrl.update(event=1)                # High Performance: leave EPP alone
+        self.assertEqual(self.restore_epp.call_count, 1)
 
     def test_boot_already_high(self):
         self.mode = 1
