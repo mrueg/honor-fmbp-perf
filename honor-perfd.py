@@ -587,10 +587,39 @@ def read_events(fd):
             yield int(match[1])
 
 
+class ErrorLog:
+    """Log a repeating main-loop error once, and note when it clears.
+
+    Without this a missing huawei-wmi module or unmounted debugfs logged the
+    same warning every 2 s for as long as the daemon ran.
+    """
+
+    def __init__(self):
+        self.last = None
+
+    def report(self, exc):
+        """Call from an except block."""
+        expected = isinstance(exc, (ValueError, OSError))
+        text = str(exc) if expected else f'{type(exc).__name__}: {exc}'
+        if text == self.last:
+            return
+        self.last = text
+        if expected:
+            logging.warning('%s', text)
+        else:
+            logging.exception('Unexpected error, continuing')
+
+    def ok(self):
+        if self.last is not None:
+            logging.info('Recovered (last error: %s)', self.last)
+            self.last = None
+
+
 def serve_client(listener, controller):
     client, _ = listener.accept()
     with client:
         client.settimeout(0.3)
+        command = None
         try:
             command = client.recv(64).decode('ascii')
             _, uid, _ = struct.unpack(
@@ -601,6 +630,9 @@ def serve_client(listener, controller):
             result = 'OK ' + controller.update(command)
         except (ValueError, OSError) as exc:
             result = 'ERR ' + str(exc)
+        except Exception:  # answer the client; the daemon keeps running
+            logging.exception('Unexpected error handling %r', command)
+            result = 'ERR internal error, see journalctl -u honor-perf'
         try:
             client.sendall(result.encode())
         except OSError:
@@ -643,6 +675,7 @@ def main():
         os.chmod(SOCKET, 0o666)
         listener.listen(8)
         due = time.monotonic()
+        errors = ErrorLog()
         while True:
             ready, _, _ = select.select([fd, listener], [], [], max(0, due - time.monotonic()))
             try:
@@ -652,10 +685,12 @@ def main():
                 if time.monotonic() >= due:
                     due = time.monotonic() + 2
                     controller.update()
+                    errors.ok()
                 if listener in ready:
                     serve_client(listener, controller)
-            except (ValueError, OSError) as exc:
-                logging.warning('%s', exc)
+            # Keep looping whatever fails: the loop also sends the imok keep-alive.
+            except Exception as exc:
+                errors.report(exc)
 
 
 if __name__ == '__main__':

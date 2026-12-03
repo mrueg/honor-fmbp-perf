@@ -267,6 +267,38 @@ class PowerProfileReadTests(unittest.TestCase):
             self.assertIsNone(daemon.get_power_profile())
 
 
+class ErrorLogTests(unittest.TestCase):
+    def test_repeats_logged_once_and_recovery_noted(self):
+        errors = daemon.ErrorLog()
+        with self.assertLogs(level='INFO') as logs:
+            for _ in range(3):
+                try:
+                    raise FileNotFoundError(2, 'No such file', '/sys/kernel/debug/huawei-wmi/arg')
+                except Exception as exc:
+                    errors.report(exc)
+            errors.ok()
+            errors.ok()
+            try:
+                {}['missing']
+            except Exception as exc:
+                errors.report(exc)
+        levels = [line.split(':')[0] for line in logs.output]
+        self.assertEqual(levels, ['WARNING', 'INFO', 'ERROR'])
+        self.assertIn('Traceback', logs.output[2])
+
+    def test_serve_client_survives_unexpected_error(self):
+        listener, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        controller = Mock()
+        controller.update.side_effect = KeyError('uid 1234')
+        fake_listener = Mock()
+        fake_listener.accept.return_value = (listener, None)
+        client.sendall(b'status')
+        with self.assertLogs(level='ERROR'):
+            daemon.serve_client(fake_listener, controller)
+        self.assertTrue(client.recv(4096).startswith(b'ERR internal error'))
+        client.close()
+
+
 class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.mode, self.ac, self.capacity = 0, 1, 90
