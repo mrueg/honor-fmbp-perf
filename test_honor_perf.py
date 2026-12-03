@@ -170,6 +170,27 @@ class InterfaceTests(unittest.TestCase):
                 self.assertEqual(daemon.main(), daemon.EXIT_UNAVAILABLE)
         self.assertEqual((daemon.EXIT_UNAVAILABLE, daemon.EXIT_CONFIG), (69, 78))
 
+    def test_kernel_lockdown(self):
+        lockdown = Mock()
+        with patch.object(daemon, 'LOCKDOWN', lockdown):
+            for text, expected in (
+                ('[none] integrity confidentiality\n', None),
+                ('none [integrity] confidentiality\n', 'integrity'),
+                ('none integrity [confidentiality]\n', 'confidentiality'),
+            ):
+                lockdown.read_text.return_value = text
+                self.assertEqual(daemon.kernel_lockdown(), expected)
+            lockdown.read_text.side_effect = FileNotFoundError
+            self.assertIsNone(daemon.kernel_lockdown())
+
+    def test_lockdown_exits_without_restart(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(daemon, 'check_dmi'), \
+                patch.object(daemon, 'kernel_lockdown', return_value='integrity'), \
+                self.assertLogs(level='ERROR') as logs:
+            self.assertEqual(daemon.main(), daemon.EXIT_UNAVAILABLE)
+        self.assertIn('Secure Boot', logs.output[0])
+
     def test_imok_only_writes_when_thermald_active(self):
         fake_imok = Mock()
         fake_imok.exists.return_value = True

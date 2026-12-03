@@ -19,6 +19,7 @@ from pathlib import Path
 
 DMI = Path('/sys/class/dmi/id')
 WMI = Path('/sys/kernel/debug/huawei-wmi')
+LOCKDOWN = Path('/sys/kernel/security/lockdown')
 VAULT = Path('/sys/devices/platform/INTC1042:00/data_vault')
 DPTF = Path('/sys/bus/acpi/devices/INTC1042:00/physical_node')
 IMOK = Path('/sys/bus/platform/devices/INTC1042:00/imok')
@@ -34,7 +35,7 @@ TITLE = 'Honor Performance Mode'
 
 # Exit codes that restarting cannot fix (sysexits.h); honor-perf.service lists
 # them in RestartPreventExitStatus= so systemd does not restart in a loop.
-EXIT_UNAVAILABLE = 69  # EX_UNAVAILABLE: not an FMB-P
+EXIT_UNAVAILABLE = 69  # EX_UNAVAILABLE: not an FMB-P, or kernel lockdown
 EXIT_CONFIG = 78       # EX_CONFIG: invalid /etc/default/honor-perf
 
 # BIOS 1.16 / Core Ultra 5 225H fallback PL2 limits (mW).
@@ -84,6 +85,17 @@ def check_dmi():
     product = (DMI / 'product_name').read_text().strip()
     if vendor != 'HONOR' or product != 'FMB-P':
         raise RuntimeError(f'Unsupported machine: {vendor!r} / {product!r} (expected HONOR / FMB-P)')
+
+
+def kernel_lockdown():
+    """Return the active lockdown mode ('integrity'/'confidentiality'), or None."""
+    try:
+        match = re.search(r'\[(\w+)\]', LOCKDOWN.read_text())
+    except OSError:
+        return None  # no lockdown LSM
+    if match and match[1] != 'none':
+        return match[1]
+    return None
 
 
 def payload(blob, kind):
@@ -534,6 +546,15 @@ def main():
         except (OSError, RuntimeError) as exc:
             logging.error('%s', exc)
             return EXIT_UNAVAILABLE
+    # Lockdown refuses writes to huawei-wmi's debugfs 'arg' file, so every
+    # GTUB/STUB call would fail; most distributions enable it under Secure Boot.
+    lockdown = kernel_lockdown()
+    if lockdown:
+        logging.error(
+            'Kernel lockdown (%s) blocks the huawei-wmi debugfs interface this daemon '
+            'needs; it is usually enabled by Secure Boot. Disable Secure Boot to use '
+            'honor-perf.', lockdown)
+        return EXIT_UNAVAILABLE
     try:
         targets = parse_vault(VAULT.read_bytes())
     except (OSError, ValueError, struct.error, lzma.LZMAError) as exc:
