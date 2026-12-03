@@ -227,6 +227,21 @@ class InterfaceTests(unittest.TestCase):
             daemon.set_power_profile('balanced')
 
 
+class PowerProfileReadTests(unittest.TestCase):
+    def test_get_power_profile(self):
+        ok = Mock(stdout='s "power-saver"\n')
+        with patch.object(daemon.subprocess, 'run', return_value=ok) as run:
+            self.assertEqual(daemon.get_power_profile(), 'power-saver')
+            self.assertEqual(run.call_args.args[0][:2], ['/usr/bin/busctl', 'get-property'])
+        with patch.object(
+            daemon.subprocess, 'run',
+            side_effect=[FileNotFoundError, FileNotFoundError, Mock(stdout='balanced\n')],
+        ):
+            self.assertEqual(daemon.get_power_profile(), 'balanced')
+        with patch.object(daemon.subprocess, 'run', side_effect=FileNotFoundError):
+            self.assertIsNone(daemon.get_power_profile())
+
+
 class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.mode, self.ac, self.capacity = 0, 1, 90
@@ -234,6 +249,7 @@ class ControllerTests(unittest.TestCase):
         self.oem = [0] * 9
         self.notify = Mock()
         self.profile = Mock()
+        self.current_profile = Mock(return_value='power-saver')
         self.epp = Mock()
         self.imok = Mock()
         self.stub = Mock(side_effect=self.set_mode)
@@ -249,6 +265,7 @@ class ControllerTests(unittest.TestCase):
             snapshot=self.snapshot,
             wmi=self.stub,
             set_power_profile=self.profile,
+            get_power_profile=self.current_profile,
             notify=self.notify,
             set_epp=self.epp,
             ping_imok=self.imok,
@@ -282,6 +299,22 @@ class ControllerTests(unittest.TestCase):
         self.imok.assert_called_once()
         self.profile.assert_called_once_with('performance')
         self.notify.assert_called_once_with('Enabled High Performance (PL1 65W / PL2 77W)')
+
+    def test_boot_keeps_saved_profile_in_smart_mode(self):
+        ctrl = daemon.Controller(daemon.FALLBACK)  # manual, stays in Smart Mode
+        ctrl.update()
+        self.profile.assert_not_called()  # user's power-saver survives the start
+        self.mode = 1
+        ctrl.update(event=1)  # Fn+P
+        self.mode = 0
+        ctrl.update(event=0)
+        self.assertEqual([c.args[0] for c in self.profile.call_args_list], ['performance', 'balanced'])
+
+    def test_boot_resets_stale_performance_profile(self):
+        self.current_profile.return_value = 'performance'
+        ctrl = daemon.Controller(daemon.FALLBACK)
+        ctrl.update()
+        self.profile.assert_called_once_with('balanced')
 
     def test_boot_already_high(self):
         self.mode = 1

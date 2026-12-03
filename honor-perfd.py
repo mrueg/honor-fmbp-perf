@@ -258,6 +258,39 @@ def set_power_profile(profile):
         logging.info('power profile sync skipped: %s', last_exc)
 
 
+def get_power_profile():
+    """Return the active power profile, or None if no profile service answers."""
+    candidates = (
+        [
+            '/usr/bin/busctl', 'get-property',
+            'org.freedesktop.UPower.PowerProfiles',
+            '/org/freedesktop/UPower/PowerProfiles',
+            'org.freedesktop.UPower.PowerProfiles',
+            'ActiveProfile',
+        ],
+        [
+            '/usr/bin/busctl', 'get-property',
+            'net.hadess.PowerProfiles',
+            '/net/hadess/PowerProfiles',
+            'net.hadess.PowerProfiles',
+            'ActiveProfile',
+        ],
+        ['/usr/bin/powerprofilesctl', 'get'],
+    )
+    for argv in candidates:
+        try:
+            out = subprocess.run(
+                argv, check=True, timeout=2, capture_output=True, text=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        # busctl prints 's "balanced"', powerprofilesctl just 'balanced'.
+        match = re.fullmatch(r'(?:s )?"?([\w-]+)"?\s*', out)
+        if match:
+            return match[1]
+    return None
+
+
 def notify(body):
     seats = active_uids()
     for bus in Path('/run/user').glob('[0-9]*/bus'):
@@ -366,9 +399,14 @@ class Controller:
 
     def observe(self, state, announce=True):
         mode, ac, _, oem = state
+        first = self.mode is None
         changed = self.mode != mode and confirmed(mode, ac, oem)
         if changed and self.config['sync_ppd']:
-            set_power_profile(('balanced', 'performance')[mode])
+            # At startup in Smart Mode, keep the profile the user chose (e.g.
+            # power-saver, which the profile daemon restores at boot); only undo
+            # a 'performance' left over from High Performance.
+            if mode or not first or get_power_profile() == 'performance':
+                set_power_profile(('balanced', 'performance')[mode])
         if changed or self.last_epp_key != (mode, ac):
             set_epp(mode, ac, self.config['ac_balanced_epp'])
             self.last_epp_key = (mode, ac)
