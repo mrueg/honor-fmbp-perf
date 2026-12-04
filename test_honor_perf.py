@@ -310,6 +310,23 @@ class ControllerTests(unittest.TestCase):
         ctrl.update(event=0)
         self.assertEqual([c.args[0] for c in self.profile.call_args_list], ['performance', 'balanced'])
 
+    def test_boot_keeps_saved_profile_epp(self):
+        ctrl = daemon.Controller(daemon.FALLBACK)
+        ctrl.update()
+        self.epp.assert_not_called()  # power-saver's EPP survives the start
+        ctrl.update()
+        self.epp.assert_not_called()
+        self.mode = 1
+        ctrl.update(event=1)
+        self.epp.assert_called_once_with(1, 1, '64')
+
+    def test_boot_balanced_profile_gets_ac_epp(self):
+        self.current_profile.return_value = 'balanced'
+        ctrl = daemon.Controller(daemon.FALLBACK)
+        ctrl.update()
+        self.profile.assert_not_called()
+        self.epp.assert_called_once_with(0, 1, '64')
+
     def test_boot_resets_stale_performance_profile(self):
         self.current_profile.return_value = 'performance'
         ctrl = daemon.Controller(daemon.FALLBACK)

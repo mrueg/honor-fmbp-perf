@@ -401,14 +401,20 @@ class Controller:
         mode, ac, _, oem = state
         first = self.mode is None
         changed = self.mode != mode and confirmed(mode, ac, oem)
+        keep_epp = False
         if changed and self.config['sync_ppd']:
             # At startup in Smart Mode, keep the profile the user chose (e.g.
             # power-saver, which the profile daemon restores at boot); only undo
             # a 'performance' left over from High Performance.
-            if mode or not first or get_power_profile() == 'performance':
+            profile = None if mode or not first else get_power_profile()
+            if mode or not first or profile == 'performance':
                 set_power_profile(('balanced', 'performance')[mode])
+            else:
+                # The kept profile set its own EPP; don't overwrite it.
+                keep_epp = profile not in (None, 'balanced')
         if changed or self.last_epp_key != (mode, ac):
-            set_epp(mode, ac, self.config['ac_balanced_epp'])
+            if not keep_epp:
+                set_epp(mode, ac, self.config['ac_balanced_epp'])
             self.last_epp_key = (mode, ac)
         wanted = target(ac, oem, self.targets) * 1000
         if number(PL2) != wanted:
