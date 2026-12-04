@@ -2,8 +2,6 @@
 [Unit]
 Description=HONOR MagicBook Pro 14 (FMB-P) performance mode daemon
 After=thermald.service sys-kernel-debug.mount systemd-logind.service
-ConditionFirmware=smbios-field(sys_vendor = HONOR)
-ConditionFirmware=smbios-field(product_name = FMB-P)
 
 [Service]
 EnvironmentFile=-/etc/default/honor-perf
