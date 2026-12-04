@@ -19,6 +19,7 @@ from pathlib import Path
 
 DMI = Path('/sys/class/dmi/id')
 WMI = Path('/sys/kernel/debug/huawei-wmi')
+LOCKDOWN = Path('/sys/kernel/security/lockdown')
 VAULT = Path('/sys/devices/platform/INTC1042:00/data_vault')
 DPTF = Path('/sys/bus/acpi/devices/INTC1042:00/physical_node')
 IMOK = Path('/sys/bus/platform/devices/INTC1042:00/imok')
@@ -32,6 +33,11 @@ EVENT = re.compile(rb'Unknown key pressed, code: 0x02a([0156])\b', re.I)
 MODES = ('Smart Mode', 'High Performance')
 TITLE = 'Honor Performance Mode'
 
+# Exit codes that restarting cannot fix (sysexits.h); honor-perf.service lists
+# them in RestartPreventExitStatus= so systemd does not restart in a loop.
+EXIT_UNAVAILABLE = 69  # EX_UNAVAILABLE: not an FMB-P, or kernel lockdown
+EXIT_CONFIG = 78       # EX_CONFIG: invalid /etc/default/honor-perf
+
 # BIOS 1.16 / Core Ultra 5 225H fallback PL2 limits (mW).
 # Fault limits are preserved even if the firmware DataVault cannot be read.
 FALLBACK = dict(
@@ -43,7 +49,12 @@ FALLBACK = dict(
 
 def env_int(name, default):
     raw = os.environ.get(name, '').strip()
-    return int(raw) if raw else default
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f'{name} must be an integer, got {raw!r}') from None
 
 
 def env_bool(name, default=True):
@@ -74,6 +85,17 @@ def check_dmi():
     product = (DMI / 'product_name').read_text().strip()
     if vendor != 'HONOR' or product != 'FMB-P':
         raise RuntimeError(f'Unsupported machine: {vendor!r} / {product!r} (expected HONOR / FMB-P)')
+
+
+def kernel_lockdown():
+    """Return the active lockdown mode ('integrity'/'confidentiality'), or None."""
+    try:
+        match = re.search(r'\[(\w+)\]', LOCKDOWN.read_text())
+    except OSError:
+        return None  # no lockdown LSM
+    if match and match[1] != 'none':
+        return match[1]
+    return None
 
 
 def payload(blob, kind):
@@ -236,6 +258,39 @@ def set_power_profile(profile):
         logging.info('power profile sync skipped: %s', last_exc)
 
 
+def get_power_profile():
+    """Return the active power profile, or None if no profile service answers."""
+    candidates = (
+        [
+            '/usr/bin/busctl', 'get-property',
+            'org.freedesktop.UPower.PowerProfiles',
+            '/org/freedesktop/UPower/PowerProfiles',
+            'org.freedesktop.UPower.PowerProfiles',
+            'ActiveProfile',
+        ],
+        [
+            '/usr/bin/busctl', 'get-property',
+            'net.hadess.PowerProfiles',
+            '/net/hadess/PowerProfiles',
+            'net.hadess.PowerProfiles',
+            'ActiveProfile',
+        ],
+        ['/usr/bin/powerprofilesctl', 'get'],
+    )
+    for argv in candidates:
+        try:
+            out = subprocess.run(
+                argv, check=True, timeout=2, capture_output=True, text=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        # busctl prints 's "balanced"', powerprofilesctl just 'balanced'.
+        match = re.fullmatch(r'(?:s )?"?([\w-]+)"?\s*', out)
+        if match:
+            return match[1]
+    return None
+
+
 def notify(body):
     seats = active_uids()
     for bus in Path('/run/user').glob('[0-9]*/bus'):
@@ -344,11 +399,22 @@ class Controller:
 
     def observe(self, state, announce=True):
         mode, ac, _, oem = state
+        first = self.mode is None
         changed = self.mode != mode and confirmed(mode, ac, oem)
+        keep_epp = False
         if changed and self.config['sync_ppd']:
-            set_power_profile(('balanced', 'performance')[mode])
+            # At startup in Smart Mode, keep the profile the user chose (e.g.
+            # power-saver, which the profile daemon restores at boot); only undo
+            # a 'performance' left over from High Performance.
+            profile = None if mode or not first else get_power_profile()
+            if mode or not first or profile == 'performance':
+                set_power_profile(('balanced', 'performance')[mode])
+            else:
+                # The kept profile set its own EPP; don't overwrite it.
+                keep_epp = profile not in (None, 'balanced')
         if changed or self.last_epp_key != (mode, ac):
-            set_epp(mode, ac, self.config['ac_balanced_epp'])
+            if not keep_epp:
+                set_epp(mode, ac, self.config['ac_balanced_epp'])
             self.last_epp_key = (mode, ac)
         wanted = target(ac, oem, self.targets) * 1000
         if number(PL2) != wanted:
@@ -513,13 +579,26 @@ def serve_client(listener, controller):
 
 def main():
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
-    config = load_config()
+    try:
+        config = load_config()
+    except ValueError as exc:
+        logging.error('/etc/default/honor-perf: %s', exc)
+        return EXIT_CONFIG
     if not config['ignore_dmi']:
         try:
             check_dmi()
         except (OSError, RuntimeError) as exc:
             logging.error('%s', exc)
-            return 1
+            return EXIT_UNAVAILABLE
+    # Lockdown refuses writes to huawei-wmi's debugfs 'arg' file, so every
+    # GTUB/STUB call would fail; most distributions enable it under Secure Boot.
+    lockdown = kernel_lockdown()
+    if lockdown:
+        logging.error(
+            'Kernel lockdown (%s) blocks the huawei-wmi debugfs interface this daemon '
+            'needs; it is usually enabled by Secure Boot. Disable Secure Boot to use '
+            'honor-perf.', lockdown)
+        return EXIT_UNAVAILABLE
     try:
         targets = parse_vault(VAULT.read_bytes())
     except (OSError, ValueError, struct.error, lzma.LZMAError) as exc:

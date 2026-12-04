@@ -153,6 +153,44 @@ class InterfaceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 daemon.load_config()
 
+    def test_config_error_names_the_variable(self):
+        with patch.dict(os.environ, {'HONOR_PERF_IMOK_INTERVAL': '4s'}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'HONOR_PERF_IMOK_INTERVAL'):
+                daemon.load_config()
+
+    def test_main_exit_codes_prevent_restart_loops(self):
+        # honor-perf.service: RestartPreventExitStatus=69 78
+        unit = (HERE / 'honor-perf.service').read_text()
+        self.assertIn('RestartPreventExitStatus=69 78', unit)
+        with self.assertLogs(level='ERROR'):
+            with patch.dict(os.environ, {'HONOR_PERF_IMOK_INTERVAL': 'x'}, clear=True):
+                self.assertEqual(daemon.main(), daemon.EXIT_CONFIG)
+            with patch.dict(os.environ, {}, clear=True), \
+                    patch.object(daemon, 'check_dmi', side_effect=RuntimeError('Unsupported machine')):
+                self.assertEqual(daemon.main(), daemon.EXIT_UNAVAILABLE)
+        self.assertEqual((daemon.EXIT_UNAVAILABLE, daemon.EXIT_CONFIG), (69, 78))
+
+    def test_kernel_lockdown(self):
+        lockdown = Mock()
+        with patch.object(daemon, 'LOCKDOWN', lockdown):
+            for text, expected in (
+                ('[none] integrity confidentiality\n', None),
+                ('none [integrity] confidentiality\n', 'integrity'),
+                ('none integrity [confidentiality]\n', 'confidentiality'),
+            ):
+                lockdown.read_text.return_value = text
+                self.assertEqual(daemon.kernel_lockdown(), expected)
+            lockdown.read_text.side_effect = FileNotFoundError
+            self.assertIsNone(daemon.kernel_lockdown())
+
+    def test_lockdown_exits_without_restart(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(daemon, 'check_dmi'), \
+                patch.object(daemon, 'kernel_lockdown', return_value='integrity'), \
+                self.assertLogs(level='ERROR') as logs:
+            self.assertEqual(daemon.main(), daemon.EXIT_UNAVAILABLE)
+        self.assertIn('Secure Boot', logs.output[0])
+
     def test_imok_only_writes_when_thermald_active(self):
         fake_imok = Mock()
         fake_imok.exists.return_value = True
@@ -189,6 +227,21 @@ class InterfaceTests(unittest.TestCase):
             daemon.set_power_profile('balanced')
 
 
+class PowerProfileReadTests(unittest.TestCase):
+    def test_get_power_profile(self):
+        ok = Mock(stdout='s "power-saver"\n')
+        with patch.object(daemon.subprocess, 'run', return_value=ok) as run:
+            self.assertEqual(daemon.get_power_profile(), 'power-saver')
+            self.assertEqual(run.call_args.args[0][:2], ['/usr/bin/busctl', 'get-property'])
+        with patch.object(
+            daemon.subprocess, 'run',
+            side_effect=[FileNotFoundError, FileNotFoundError, Mock(stdout='balanced\n')],
+        ):
+            self.assertEqual(daemon.get_power_profile(), 'balanced')
+        with patch.object(daemon.subprocess, 'run', side_effect=FileNotFoundError):
+            self.assertIsNone(daemon.get_power_profile())
+
+
 class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.mode, self.ac, self.capacity = 0, 1, 90
@@ -196,6 +249,7 @@ class ControllerTests(unittest.TestCase):
         self.oem = [0] * 9
         self.notify = Mock()
         self.profile = Mock()
+        self.current_profile = Mock(return_value='power-saver')
         self.epp = Mock()
         self.imok = Mock()
         self.stub = Mock(side_effect=self.set_mode)
@@ -211,6 +265,7 @@ class ControllerTests(unittest.TestCase):
             snapshot=self.snapshot,
             wmi=self.stub,
             set_power_profile=self.profile,
+            get_power_profile=self.current_profile,
             notify=self.notify,
             set_epp=self.epp,
             ping_imok=self.imok,
@@ -244,6 +299,39 @@ class ControllerTests(unittest.TestCase):
         self.imok.assert_called_once()
         self.profile.assert_called_once_with('performance')
         self.notify.assert_called_once_with('Enabled High Performance (PL1 65W / PL2 77W)')
+
+    def test_boot_keeps_saved_profile_in_smart_mode(self):
+        ctrl = daemon.Controller(daemon.FALLBACK)  # manual, stays in Smart Mode
+        ctrl.update()
+        self.profile.assert_not_called()  # user's power-saver survives the start
+        self.mode = 1
+        ctrl.update(event=1)  # Fn+P
+        self.mode = 0
+        ctrl.update(event=0)
+        self.assertEqual([c.args[0] for c in self.profile.call_args_list], ['performance', 'balanced'])
+
+    def test_boot_keeps_saved_profile_epp(self):
+        ctrl = daemon.Controller(daemon.FALLBACK)
+        ctrl.update()
+        self.epp.assert_not_called()  # power-saver's EPP survives the start
+        ctrl.update()
+        self.epp.assert_not_called()
+        self.mode = 1
+        ctrl.update(event=1)
+        self.epp.assert_called_once_with(1, 1, '64')
+
+    def test_boot_balanced_profile_gets_ac_epp(self):
+        self.current_profile.return_value = 'balanced'
+        ctrl = daemon.Controller(daemon.FALLBACK)
+        ctrl.update()
+        self.profile.assert_not_called()
+        self.epp.assert_called_once_with(0, 1, '64')
+
+    def test_boot_resets_stale_performance_profile(self):
+        self.current_profile.return_value = 'performance'
+        ctrl = daemon.Controller(daemon.FALLBACK)
+        ctrl.update()
+        self.profile.assert_called_once_with('balanced')
 
     def test_boot_already_high(self):
         self.mode = 1
